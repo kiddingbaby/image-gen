@@ -7,6 +7,7 @@
 ### Added
 
 - `image-gen mcp`：把生成、编辑和模型列表暴露成 MCP 工具，支持 stdio 与 streamable HTTP；HTTP 模式可用 Bearer 服务 token 鉴权。工具直接复用 CLI 的配置、参数校验、请求与落盘逻辑，CLI 行为不变。
+- `image-gen mcp` 服务模式：产物按内容哈希留存到 `--state-dir`，`audit.jsonl` 记录调用审计，`--retention-days` 定期清理过期产物；工具返回 `artifact_id`/`sha256`，`edit_image` 支持 `artifact_ids` 复用已留存图片；HTTP 增加公开的 `/health`、`/healthz`。
 
 ## [0.12.0] - 2026-11-09
 

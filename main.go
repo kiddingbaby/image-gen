@@ -131,6 +131,9 @@ type options struct {
 	mcpAddr              string
 	mcpPath              string
 	mcpToken             string
+	mcpStateDir          string
+	mcpRetentionDays     int
+	mcpNoStore           bool
 }
 
 type optionalIntValue struct {

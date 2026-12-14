@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,6 +24,8 @@ const (
 	mcpInlineImageLimit  = 1 << 20 // 超过这个大小的图只回路径，不塞进 MCP content
 	mcpMaxRequestBody    = 64 << 20
 	mcpReadHeaderTimeout = 10 * time.Second
+	mcpDefaultRetention  = 30 // 产物保留天数；0 表示不清理
+	mcpCleanupInterval   = time.Hour
 )
 
 // mcpExitHints 把 CLI 的退出码翻译成 agent 能直接执行的下一步。
@@ -51,6 +54,9 @@ func newMCPCmd(o *options) *cobra.Command {
 	cmd.Flags().StringVar(&o.mcpAddr, "addr", mcpDefaultAddr, "HTTP 监听地址（--transport http 时生效）")
 	cmd.Flags().StringVar(&o.mcpPath, "path", mcpDefaultPath, "HTTP MCP 路径（--transport http 时生效）")
 	cmd.Flags().StringVar(&o.mcpToken, "service-token", "", "HTTP 服务的 Bearer token；也可用 IMAGE_GEN_SERVICE_TOKEN")
+	cmd.Flags().StringVar(&o.mcpStateDir, "state-dir", defaultMCPStateDir(), "产物与审计日志的保存目录")
+	cmd.Flags().IntVar(&o.mcpRetentionDays, "retention-days", mcpDefaultRetention, "产物保留天数，0 表示不清理")
+	cmd.Flags().BoolVar(&o.mcpNoStore, "no-store", false, "不保存产物、不写审计日志（仅调试用）")
 	return cmd
 }
 
@@ -63,17 +69,39 @@ streamable HTTP 供远程客户端或网关连接；--service-token 设置后要
 Authorization: Bearer <token>：
   image-gen mcp --transport http --addr 127.0.0.1:8090 --path /mcp
 
-工具直接复用 CLI 的配置解析、请求和落盘逻辑，配置文件与环境变量与 CLI 相同。`
+工具直接复用 CLI 的配置解析、请求和落盘逻辑，配置文件与环境变量与 CLI 相同。
+产物默认保存在 --state-dir（默认 $XDG_STATE_HOME/image-gen 或 ~/.local/state/image-gen）：
+artifacts/ 下按内容哈希落盘，audit.jsonl 记录每次调用；--retention-days 控制产物清理。
+返回的 artifact_id 可直接用于 edit_image 的 artifact_ids，不需要重新上传。`
 
 const mcpExamples = `  image-gen mcp
   image-gen mcp --transport http --addr 127.0.0.1:8090
-  IMAGE_GEN_SERVICE_TOKEN=secret image-gen mcp --transport http`
+  IMAGE_GEN_SERVICE_TOKEN=secret image-gen mcp --transport http
+  image-gen mcp --state-dir ~/.local/state/image-gen --retention-days 30`
 
 func cmdMCP(o *options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	service := &mcpService{root: o}
+	if !o.mcpNoStore {
+		stateDir := strings.TrimSpace(o.mcpStateDir)
+		if stateDir == "" {
+			stateDir = defaultMCPStateDir()
+		}
+		store, err := newArtifactStore(stateDir, o.mcpRetentionDays)
+		if err != nil {
+			return withExit(exitConfig, err)
+		}
+		service.store = store
+		defer func() { _ = store.Close() }()
+		if removed, err := store.Cleanup(time.Now()); err != nil {
+			warnf("清理过期产物失败：%v", err)
+		} else if removed > 0 {
+			fmt.Fprintf(os.Stderr, "image-gen: 清理过期产物 %d 个\n", removed)
+		}
+	}
+
 	switch strings.TrimSpace(o.mcpTransport) {
 	case "stdio":
 		return service.server().Run(ctx, &mcp.StdioTransport{})
@@ -87,7 +115,8 @@ func cmdMCP(o *options) error {
 // mcpService 持有 root 选项（配置文件路径、base-url、超时等），每次工具调用
 // 再基于它构造独立的 options，避免并发调用互相污染。
 type mcpService struct {
-	root *options
+	root  *options
+	store *artifactStore
 }
 
 func (s *mcpService) server() *mcp.Server {
@@ -98,14 +127,14 @@ func (s *mcpService) server() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "generate_image",
-		Description: "通过兼容 OpenAI Images API 的网关生成图片并落盘。" +
-			"返回图片的绝对路径；小图会同时作为 image content 返回，便于客户端直接显示。",
+		Description: "通过兼容 OpenAI Images API 的网关生成图片并留存。" +
+			"返回 artifact_id、sha256 和稳定的绝对路径；小图会同时作为 image content 返回。",
 	}, s.generate)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "edit_image",
-		Description: "编辑本地图片或引用图，另存新文件并返回绝对路径。" +
-			"本地路径按 images → image_urls → image_file_ids 的顺序提交。",
+		Description: "编辑本地图片、已留存产物或引用图，另存新文件并返回 artifact_id 与路径。" +
+			"引用顺序：images → artifact_ids → image_urls → image_file_ids。",
 	}, s.edit)
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -117,11 +146,14 @@ func (s *mcpService) server() *mcp.Server {
 }
 
 type mcpImageItem struct {
-	Path   string `json:"path"`
-	Width  int    `json:"width,omitempty"`
-	Height int    `json:"height,omitempty"`
-	Bytes  int    `json:"bytes,omitempty"`
-	Format string `json:"format,omitempty"`
+	Path       string `json:"path"`
+	ArtifactID string `json:"artifact_id,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+	OutputPath string `json:"output_path,omitempty"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	Bytes      int    `json:"bytes,omitempty"`
+	Format     string `json:"format,omitempty"`
 }
 
 type mcpImageOutput struct {
@@ -164,6 +196,7 @@ type mcpImageInput struct {
 type mcpEditInput struct {
 	mcpImageInput
 	Images       []string `json:"images,omitempty" jsonschema:"1-16 张本地 PNG/JPEG/WebP 路径"`
+	ArtifactIDs  []string `json:"artifact_ids,omitempty" jsonschema:"已留存的 artifact_id，用于修改之前生成的图"`
 	ImageURLs    []string `json:"image_urls,omitempty" jsonschema:"HTTP(S) URL 或 data URL 引用图"`
 	ImageFileIDs []string `json:"image_file_ids,omitempty" jsonschema:"已上传的 File ID 引用图"`
 	Mask         string   `json:"mask,omitempty" jsonschema:"本地 PNG mask，透明区域为修改范围"`
@@ -183,6 +216,7 @@ func (s *mcpService) baseOptions(ctx context.Context) *options {
 		ctx:        ctx,
 		quiet:      true,
 		n:          1,
+		stdout:     io.Discard, // stdio 传输下 stdout 只能是 JSON-RPC
 		configPath: s.root.configPath,
 		baseURL:    s.root.baseURL,
 		timeout:    s.root.timeout,
@@ -237,13 +271,25 @@ func applyImageInput(o *options, in *mcpImageInput) {
 func (s *mcpService) generate(ctx context.Context, _ *mcp.CallToolRequest, in mcpImageInput) (*mcp.CallToolResult, mcpImageOutput, error) {
 	o := s.baseOptions(ctx)
 	applyImageInput(o, &in)
-	return s.runImage(o, false)
+	return s.runImage(o, false, "generate_image")
 }
 
 func (s *mcpService) edit(ctx context.Context, _ *mcp.CallToolRequest, in mcpEditInput) (*mcp.CallToolResult, mcpImageOutput, error) {
 	o := s.baseOptions(ctx)
 	applyImageInput(o, &in.mcpImageInput)
 	for _, path := range in.Images {
+		o.sources = append(o.sources, imageSource{"local", path})
+		o.imagePaths = append(o.imagePaths, path)
+		o.supplied["image"] = true
+	}
+	for _, id := range in.ArtifactIDs {
+		if s.store == nil {
+			return nil, mcpImageOutput{Status: "failed"}, errors.New("未启用产物存储（--no-store），artifact_ids 不可用")
+		}
+		path, resolveErr := s.store.Resolve(id)
+		if resolveErr != nil {
+			return nil, mcpImageOutput{Status: "failed"}, resolveErr
+		}
 		o.sources = append(o.sources, imageSource{"local", path})
 		o.imagePaths = append(o.imagePaths, path)
 		o.supplied["image"] = true
@@ -280,26 +326,135 @@ func (s *mcpService) edit(ctx context.Context, _ *mcp.CallToolRequest, in mcpEdi
 		o.markupFileID = in.MarkupFileID
 		o.supplied["markup-file-id"] = true
 	}
-	return s.runImage(o, true)
+	return s.runImage(o, true, "edit_image")
 }
 
-func (s *mcpService) runImage(o *options, editing bool) (*mcp.CallToolResult, mcpImageOutput, error) {
+type storedArtifact struct {
+	info         artifactInfo
+	originalPath string
+	ok           bool
+}
+
+func (s *mcpService) runImage(o *options, editing bool, tool string) (*mcp.CallToolResult, mcpImageOutput, error) {
+	start := time.Now()
 	output := mcpImageOutput{Status: "failed"}
+
 	if strings.TrimSpace(o.prompt) == "" {
-		return nil, output, errors.New("prompt 不能为空")
+		err := withExit(exitUsage, errors.New("prompt 不能为空"))
+		s.recordImageAudit(tool, o, start, nil, err, nil)
+		return nil, output, err
 	}
 	if editing && len(o.sources) == 0 {
-		return nil, output, errors.New("images / image_urls / image_file_ids 至少需要一项")
+		err := withExit(exitUsage, errors.New("images / artifact_ids / image_urls / image_file_ids 至少需要一项"))
+		s.recordImageAudit(tool, o, start, nil, err, nil)
+		return nil, output, err
+	}
+
+	// 服务模式下每次调用使用临时输出目录；产物留存后删除临时文件，
+	// 避免长期运行的服务在 cwd 里堆文件。
+	tempDir := ""
+	if s.store != nil && strings.TrimSpace(o.out) == "" {
+		dir, err := os.MkdirTemp("", "image-gen-mcp-")
+		if err != nil {
+			werr := withExit(exitGeneral, fmt.Errorf("创建临时输出目录失败：%w", err))
+			s.recordImageAudit(tool, o, start, nil, werr, nil)
+			return nil, output, werr
+		}
+		tempDir = dir
+		o.out = dir
+	}
+	if tempDir != "" {
+		defer func() { _ = os.RemoveAll(tempDir) }()
 	}
 
 	cfg, err := loadConfig(o.configPath)
 	if err != nil {
-		return nil, output, withExit(exitConfig, err)
+		werr := withExit(exitConfig, err)
+		s.recordImageAudit(tool, o, start, nil, werr, nil)
+		return nil, output, werr
 	}
 	if err := cmdImage(o, cfg, editing); err != nil {
+		s.recordImageAudit(tool, o, start, nil, err, o.result)
 		return nil, output, mcpImageError(err, o.result)
 	}
-	return renderMCPImageResult(o.result)
+
+	stored := make([]storedArtifact, len(o.result.Images))
+	if s.store != nil {
+		for i := range o.result.Images {
+			image := &o.result.Images[i]
+			raw, readErr := os.ReadFile(image.Path)
+			if readErr != nil {
+				warnf("读取产物 %s 失败，跳过留存：%v", image.Path, readErr)
+				continue
+			}
+			info, saveErr := s.store.Save(raw, image.Format)
+			if saveErr != nil {
+				warnf("留存产物失败：%v", saveErr)
+				continue
+			}
+			stored[i] = storedArtifact{info: info, originalPath: image.Path, ok: true}
+			image.Path = info.Path
+			image.Bytes = info.Bytes
+		}
+	}
+
+	result, rendered, renderErr := renderMCPImageResult(o.result, stored)
+	if renderErr != nil {
+		s.recordImageAudit(tool, o, start, &rendered, renderErr, o.result)
+		return nil, rendered, renderErr
+	}
+	s.recordImageAudit(tool, o, start, &rendered, nil, o.result)
+	return result, rendered, nil
+}
+
+// recordImageAudit 把一次工具调用写入 audit.jsonl；失败只告警，不影响调用结果。
+func (s *mcpService) recordImageAudit(tool string, o *options, start time.Time, output *mcpImageOutput, callErr error, result *imageResult) {
+	if s == nil || s.store == nil {
+		return
+	}
+	record := auditRecord{
+		SchemaVersion: auditSchemaVersion,
+		Time:          time.Now().Format(time.RFC3339),
+		Tool:          tool,
+		Status:        "succeeded",
+		PromptSHA256:  promptSHA256(o.prompt),
+		PromptExcerpt: promptExcerpt(o.prompt),
+		PromptChars:   promptChars(o.prompt),
+		DurationMS:    time.Since(start).Milliseconds(),
+	}
+	if output != nil {
+		record.Status = output.Status
+		record.Model = output.Model
+		record.RequestID = output.RequestID
+		record.Images = output.Images
+		record.Warnings = output.Warnings
+	}
+	if result != nil && result.RequestID != nil && record.RequestID == "" {
+		record.RequestID = *result.RequestID
+	}
+	if callErr != nil {
+		record.Status = "failed"
+		auditErr := &auditError{ExitCode: exitCodeOf(callErr), Message: truncate(callErr.Error(), 500)}
+		var failure *imageFailure
+		if errors.As(callErr, &failure) {
+			auditErr.Code = failure.Code
+			auditErr.Stage = failure.Stage
+			auditErr.GenerationStatus = failure.GenerationStatus
+			auditErr.RetryScope = failure.Retry.Scope
+			auditErr.RetryAfterSeconds = failure.Retry.AfterSeconds
+			auditErr.Message = truncate(failure.Message, 500)
+			if auditErr.GenerationStatus == "" && result != nil {
+				auditErr.GenerationStatus = result.generationStatus
+			}
+			if record.RequestID == "" && failure.RequestID != nil {
+				record.RequestID = *failure.RequestID
+			}
+		}
+		record.Error = auditErr
+	}
+	if err := s.store.Audit(record); err != nil {
+		warnf("写审计日志失败：%v", err)
+	}
 }
 
 func mcpImageError(err error, result *imageResult) error {
@@ -322,6 +477,25 @@ func mcpImageError(err error, result *imageResult) error {
 	if meta != "" {
 		parts = append(parts, "["+meta+"]")
 	}
+	if failure != nil {
+		generationStatus := failure.GenerationStatus
+		if generationStatus == "" && result != nil {
+			generationStatus = result.generationStatus
+		}
+		if generationStatus != "" && generationStatus != "not_started" {
+			parts = append(parts, "generation_status="+generationStatus)
+		}
+		if failure.Retry.Scope != "" && failure.Retry.Scope != "none" {
+			retry := "retry=" + failure.Retry.Scope
+			if failure.Retry.AfterSeconds != nil {
+				retry += fmt.Sprintf("(after %.1fs)", *failure.Retry.AfterSeconds)
+			}
+			parts = append(parts, retry)
+		}
+		if failure.HTTPStatus != nil {
+			parts = append(parts, fmt.Sprintf("http_status=%d", *failure.HTTPStatus))
+		}
+	}
 	if result != nil && result.RequestID != nil && *result.RequestID != "" {
 		parts = append(parts, "request_id="+*result.RequestID)
 	}
@@ -340,7 +514,7 @@ var imageMIMETypes = map[string]string{
 	"svg":  "image/svg+xml",
 }
 
-func renderMCPImageResult(result *imageResult) (*mcp.CallToolResult, mcpImageOutput, error) {
+func renderMCPImageResult(result *imageResult, stored []storedArtifact) (*mcp.CallToolResult, mcpImageOutput, error) {
 	if result == nil {
 		return nil, mcpImageOutput{Status: "failed"}, errors.New("image-gen 没有返回结果")
 	}
@@ -371,19 +545,30 @@ func renderMCPImageResult(result *imageResult) (*mcp.CallToolResult, mcpImageOut
 
 	content := make([]mcp.Content, 0, len(result.Images)+1)
 	for index, image := range result.Images {
-		output.Images = append(output.Images, mcpImageItem{
+		item := mcpImageItem{
 			Path:   image.Path,
 			Width:  image.Width,
 			Height: image.Height,
 			Bytes:  image.Bytes,
 			Format: image.Format,
-		})
+		}
+		if index < len(stored) && stored[index].ok {
+			item.ArtifactID = stored[index].info.ID
+			item.SHA256 = stored[index].info.SHA256
+			if stored[index].originalPath != image.Path {
+				item.OutputPath = stored[index].originalPath
+			}
+		}
+		output.Images = append(output.Images, item)
 		detail := image.Path
 		if image.Width > 0 && image.Height > 0 {
 			detail += fmt.Sprintf(" %dx%d", image.Width, image.Height)
 		}
 		if image.Bytes > 0 {
 			detail += " " + humanBytes(image.Bytes)
+		}
+		if item.ArtifactID != "" {
+			detail += " artifact=" + item.ArtifactID
 		}
 		lines = append(lines, fmt.Sprintf("%d. %s", index+1, detail))
 
@@ -444,6 +629,30 @@ func (s *mcpService) models(ctx context.Context, _ *mcp.CallToolRequest, in mcpM
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.Join(lines, "\n")}}}, output, nil
 }
 
+// httpHandler 组装 MCP 路由：/mcp 需要 Bearer，/health 与 /healthz 公开给探针。
+func (s *mcpService) httpHandler(token string) http.Handler {
+	server := s.server()
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return server
+	}, &mcp.StreamableHTTPOptions{
+		MaxRequestBodyBytes: mcpMaxRequestBody,
+	})
+
+	path := strings.TrimSpace(s.root.mcpPath)
+	if path == "" {
+		path = mcpDefaultPath
+	}
+	mux := http.NewServeMux()
+	mux.Handle(path, bearerAuth(token, handler))
+	health := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok\n"))
+	}
+	mux.HandleFunc("/health", health)
+	mux.HandleFunc("/healthz", health)
+	return mux
+}
+
 func (s *mcpService) runHTTP(ctx context.Context) error {
 	token := strings.TrimSpace(s.root.mcpToken)
 	if token == "" {
@@ -452,25 +661,15 @@ func (s *mcpService) runHTTP(ctx context.Context) error {
 	if token == "" {
 		fmt.Fprintln(os.Stderr, "image-gen: 警告：未设置 --service-token / IMAGE_GEN_SERVICE_TOKEN，HTTP MCP 不校验调用方")
 	}
-
-	server := s.server()
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
-		return server
-	}, &mcp.StreamableHTTPOptions{
-		MaxRequestBodyBytes: mcpMaxRequestBody,
-	})
-
-	mux := http.NewServeMux()
-	mux.Handle(s.root.mcpPath, bearerAuth(token, handler))
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte("ok\n"))
-	})
+	if s.store != nil {
+		go s.cleanupLoop(ctx)
+	}
 
 	srv := &http.Server{
 		Addr:              s.root.mcpAddr,
-		Handler:           mux,
+		Handler:           s.httpHandler(token),
 		ReadHeaderTimeout: mcpReadHeaderTimeout,
+		IdleTimeout:       2 * time.Minute,
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -488,6 +687,28 @@ func (s *mcpService) runHTTP(ctx context.Context) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)
+	}
+}
+
+// cleanupLoop 定期清理过期产物；审计日志不参与清理。
+func (s *mcpService) cleanupLoop(ctx context.Context) {
+	if s.store == nil || s.store.retention <= 0 {
+		return
+	}
+	ticker := time.NewTicker(mcpCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			removed, err := s.store.Cleanup(time.Now())
+			if err != nil {
+				warnf("清理过期产物失败：%v", err)
+			} else if removed > 0 {
+				fmt.Fprintf(os.Stderr, "image-gen: 清理过期产物 %d 个\n", removed)
+			}
+		}
 	}
 }
 
