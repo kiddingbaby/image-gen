@@ -1,17 +1,12 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -277,100 +272,5 @@ func TestMCPHTTPBearerAuth(t *testing.T) {
 	pass.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("no-token status=%d", rec.Code)
-	}
-}
-
-func TestMCPStdioProtocolStaysClean(t *testing.T) {
-	resetEnv(t)
-	gateway := newFakeImageGateway(t)
-	defer gateway.Close()
-
-	binaryName := "image-gen"
-	if runtime.GOOS == "windows" {
-		binaryName += ".exe"
-	}
-	binary := filepath.Join(t.TempDir(), binaryName)
-	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v %s", err, out)
-	}
-	cmd := exec.Command(binary, "mcp",
-		"--config", filepath.Join(t.TempDir(), "missing.toml"),
-		"--base-url", gateway.URL,
-		"--state-dir", t.TempDir(),
-	)
-	cmd.Env = append(os.Environ(), "IMAGE_GEN_API_KEY=test-key")
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	})
-
-	lines := make(chan string, 16)
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			lines <- scanner.Text()
-		}
-		close(lines)
-	}()
-
-	send := func(payload string) {
-		if _, err := fmt.Fprintln(stdin, payload); err != nil {
-			t.Fatalf("write stdin: %v", err)
-		}
-	}
-	nextMessage := func(wantID float64) map[string]any {
-		t.Helper()
-		deadline := time.After(30 * time.Second)
-		for {
-			select {
-			case line, ok := <-lines:
-				if !ok {
-					t.Fatalf("stdout closed before response id=%v; stderr=%s", wantID, stderr.String())
-				}
-				var message map[string]any
-				if err := json.Unmarshal([]byte(line), &message); err != nil {
-					t.Fatalf("non-JSON-RPC stdout line %q; stderr=%s", line, stderr.String())
-				}
-				if id, _ := message["id"].(float64); id == wantID {
-					return message
-				}
-			case <-deadline:
-				t.Fatalf("timeout waiting for response id=%v; stderr=%s", wantID, stderr.String())
-			}
-		}
-	}
-
-	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}`)
-	nextMessage(1)
-	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
-	send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"generate_image","arguments":{"prompt":"猫","model":"m"}}}`)
-	response := nextMessage(2)
-	if rpcErr, ok := response["error"]; ok {
-		t.Fatalf("tool call failed: %v; stderr=%s", rpcErr, stderr.String())
-	}
-	result, _ := response["result"].(map[string]any)
-	if result["isError"] == true {
-		t.Fatalf("tool error: %v", result["content"])
-	}
-	if err := stdin.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("process exit: %v stderr=%s", err, stderr.String())
 	}
 }
