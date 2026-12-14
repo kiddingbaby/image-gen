@@ -74,6 +74,18 @@ image-gen generate "..." --model <模型> --count 2 --format webp --output-dir .
 
 默认 stdout 每行一个落盘绝对路径；加 `--json` 时 stdout 只有一个 JSON 对象，告警走 stderr。退出码区分「改命令」（2）、「补配置」（3）、「网络错误」（4）与「上游报错」（5），完整对照在 skill 文档里。
 
+## MCP
+
+同一份二进制也能作为 MCP server 运行，工具为 `generate_image`、`edit_image`、`list_models`，复用上面的配置、参数与落盘逻辑：
+
+```sh
+image-gen mcp                                            # stdio，供客户端作为子进程拉起
+image-gen mcp --transport http --addr 127.0.0.1:8090     # streamable HTTP
+IMAGE_GEN_SERVICE_TOKEN=secret image-gen mcp --transport http
+```
+
+HTTP 模式设置 `--service-token`（或 `IMAGE_GEN_SERVICE_TOKEN`）后要求 `Authorization: Bearer <token>`；不设置时只建议监听本机。工具返回图片绝对路径，小于 1 MB 的图同时以 image content 内联返回。CLI 行为不变。
+
 ## 开发
 
 接口演进见 [官方能力对照](docs/api-coverage.md)和 [OpenAI Images API 兼容接口设计](docs/specs/openai-images-compatibility.md)。工作区已实现该契约；协议测试与真实服务验证分别记录。

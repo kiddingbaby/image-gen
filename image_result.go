@@ -47,6 +47,7 @@ type savedPreview struct {
 	savedImage
 }
 type imageResult struct {
+	writer           io.Writer
 	sequence         int
 	jsonl            bool
 	outputErr        error
@@ -107,7 +108,7 @@ func finishImage(o *options, operation string, err error) error {
 			return outputErr
 		}
 	} else if o.jsonOutput {
-		if outputErr := json.NewEncoder(os.Stdout).Encode(r); outputErr != nil {
+		if outputErr := json.NewEncoder(o.stdoutWriter()).Encode(r); outputErr != nil {
 			return imageError(exitGeneral, "output_failed", "output", fmt.Errorf("写入 stdout 失败：%w", outputErr))
 		}
 	}

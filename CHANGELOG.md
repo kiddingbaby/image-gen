@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `image-gen mcp`：把生成、编辑和模型列表暴露成 MCP 工具，支持 stdio 与 streamable HTTP；HTTP 模式可用 Bearer 服务 token 鉴权。工具直接复用 CLI 的配置、参数校验、请求与落盘逻辑，CLI 行为不变。
+
 ## [0.12.0] - 2026-11-09
 
 ### Added
