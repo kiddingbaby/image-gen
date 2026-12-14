@@ -84,11 +84,11 @@ image-gen mcp --transport http --addr 127.0.0.1:8090     # streamable HTTP
 IMAGE_GEN_SERVICE_TOKEN=secret image-gen mcp --transport http
 ```
 
-HTTP 模式设置 `--service-token`（或 `IMAGE_GEN_SERVICE_TOKEN`）后要求 `Authorization: Bearer <token>`；`/health` 与 `/healthz` 公开给探针，不设置 token 时只建议监听本机。
+HTTP 模式必须设置 `--service-token` 或 `IMAGE_GEN_SERVICE_TOKEN`，否则拒绝启动（仅本机调试可加 `--allow-unauthenticated`）；`/mcp` 要求 `Authorization: Bearer <token>`，`/health` 与 `/healthz` 公开给探针，空闲会话 30 分钟过期。
 
-服务模式默认把产物保存在 `--state-dir`（默认 `$XDG_STATE_HOME/image-gen` 或 `~/.local/state/image-gen`）：`artifacts/` 下按内容哈希落盘，`audit.jsonl` 记录每次调用（时间、工具、模型、prompt 哈希/摘要、artifact、request_id、耗时、错误阶段）；`--retention-days`（默认 30，0 表示不清理）定期删除过期产物，审计日志不自动清理；`--no-store` 关闭产物与审计，仅用于调试。
+服务模式默认把产物保存在 `--state-dir`（默认 `$XDG_STATE_HOME/image-gen` 或 `~/.local/state/image-gen`）：`artifacts/` 下按内容哈希落盘，`audit.jsonl` 记录每次调用（时间、工具、模型、prompt 哈希/摘要、artifact、request_id、耗时、错误阶段），超过 `--audit-max-bytes`（默认 64 MiB）轮转到 `audit.jsonl.1`；`--retention-days`（默认 30，0 表示不清理）定期删除过期产物，审计日志不自动按时间清理；`--no-store` 关闭产物与审计，仅用于调试。
 
-工具返回 `artifact_id`、`sha256` 与稳定路径，小于 1 MB 的图同时以 image content 内联；编辑时可把 `artifact_ids` 传给 `edit_image` 修改已留存产物，不需要重新上传。CLI 行为不变。
+工具返回 `artifact_id`、`sha256` 与稳定路径，小于 1 MB 的图同时以 image content 内联；指定 `output_dir` 时额外返回 `output_path`。编辑时可把 `artifact_ids` 传给 `edit_image` 修改已留存产物，不需要重新上传。`prompt` 不能是单个 `-`（MCP 不支持 stdin 提示词）。CLI 行为不变。
 
 ## 开发
 

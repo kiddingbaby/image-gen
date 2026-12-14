@@ -134,6 +134,8 @@ type options struct {
 	mcpStateDir          string
 	mcpRetentionDays     int
 	mcpNoStore           bool
+	mcpAuditMaxBytes     int64
+	mcpAllowUnauth       bool
 }
 
 type optionalIntValue struct {

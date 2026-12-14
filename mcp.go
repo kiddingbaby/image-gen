@@ -26,6 +26,7 @@ const (
 	mcpReadHeaderTimeout = 10 * time.Second
 	mcpDefaultRetention  = 30 // 产物保留天数；0 表示不清理
 	mcpCleanupInterval   = time.Hour
+	mcpSessionTimeout    = 30 * time.Minute
 )
 
 // mcpExitHints 把 CLI 的退出码翻译成 agent 能直接执行的下一步。
@@ -57,6 +58,8 @@ func newMCPCmd(o *options) *cobra.Command {
 	cmd.Flags().StringVar(&o.mcpStateDir, "state-dir", defaultMCPStateDir(), "产物与审计日志的保存目录")
 	cmd.Flags().IntVar(&o.mcpRetentionDays, "retention-days", mcpDefaultRetention, "产物保留天数，0 表示不清理")
 	cmd.Flags().BoolVar(&o.mcpNoStore, "no-store", false, "不保存产物、不写审计日志（仅调试用）")
+	cmd.Flags().Int64Var(&o.mcpAuditMaxBytes, "audit-max-bytes", defaultAuditMaxBytes, "audit.jsonl 轮转阈值，0 表示不轮转")
+	cmd.Flags().BoolVar(&o.mcpAllowUnauth, "allow-unauthenticated", false, "HTTP 模式允许无 token 启动（仅本机调试）")
 	return cmd
 }
 
@@ -65,8 +68,8 @@ const mcpLong = `把生成、编辑和模型列表暴露成 MCP 工具。
 stdio（默认）供客户端作为子进程拉起：
   image-gen mcp
 
-streamable HTTP 供远程客户端或网关连接；--service-token 设置后要求
-Authorization: Bearer <token>：
+streamable HTTP 供远程客户端或网关连接；必须设置 --service-token 或
+IMAGE_GEN_SERVICE_TOKEN，否则拒绝启动（仅本机调试可加 --allow-unauthenticated）：
   image-gen mcp --transport http --addr 127.0.0.1:8090 --path /mcp
 
 工具直接复用 CLI 的配置解析、请求和落盘逻辑，配置文件与环境变量与 CLI 相同。
@@ -77,7 +80,7 @@ artifacts/ 下按内容哈希落盘，audit.jsonl 记录每次调用；--retenti
 const mcpExamples = `  image-gen mcp
   image-gen mcp --transport http --addr 127.0.0.1:8090
   IMAGE_GEN_SERVICE_TOKEN=secret image-gen mcp --transport http
-  image-gen mcp --state-dir ~/.local/state/image-gen --retention-days 30`
+  image-gen mcp --state-dir ~/.local/state/image-gen --retention-days 30 --audit-max-bytes 67108864`
 
 func cmdMCP(o *options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -89,7 +92,7 @@ func cmdMCP(o *options) error {
 		if stateDir == "" {
 			stateDir = defaultMCPStateDir()
 		}
-		store, err := newArtifactStore(stateDir, o.mcpRetentionDays)
+		store, err := newArtifactStore(stateDir, o.mcpRetentionDays, o.mcpAuditMaxBytes)
 		if err != nil {
 			return withExit(exitConfig, err)
 		}
@@ -344,11 +347,18 @@ func (s *mcpService) runImage(o *options, editing bool, tool string) (*mcp.CallT
 		s.recordImageAudit(tool, o, start, nil, err, nil)
 		return nil, output, err
 	}
+	if o.prompt == "-" {
+		err := withExit(exitUsage, errors.New(`prompt 不能是单个 "-"：MCP 不支持从 stdin 读取提示词`))
+		s.recordImageAudit(tool, o, start, nil, err, nil)
+		return nil, output, err
+	}
 	if editing && len(o.sources) == 0 {
 		err := withExit(exitUsage, errors.New("images / artifact_ids / image_urls / image_file_ids 至少需要一项"))
 		s.recordImageAudit(tool, o, start, nil, err, nil)
 		return nil, output, err
 	}
+
+	explicitOutputDir := o.supplied["output-dir"]
 
 	// 服务模式下每次调用使用临时输出目录；产物留存后删除临时文件，
 	// 避免长期运行的服务在 cwd 里堆文件。
@@ -363,8 +373,13 @@ func (s *mcpService) runImage(o *options, editing bool, tool string) (*mcp.CallT
 		tempDir = dir
 		o.out = dir
 	}
+	keepTempDir := false
 	if tempDir != "" {
-		defer func() { _ = os.RemoveAll(tempDir) }()
+		defer func() {
+			if !keepTempDir {
+				_ = os.RemoveAll(tempDir)
+			}
+		}()
 	}
 
 	cfg, err := loadConfig(o.configPath)
@@ -380,21 +395,37 @@ func (s *mcpService) runImage(o *options, editing bool, tool string) (*mcp.CallT
 
 	stored := make([]storedArtifact, len(o.result.Images))
 	if s.store != nil {
+		var persistErr error
 		for i := range o.result.Images {
 			image := &o.result.Images[i]
 			raw, readErr := os.ReadFile(image.Path)
 			if readErr != nil {
-				warnf("读取产物 %s 失败，跳过留存：%v", image.Path, readErr)
+				persistErr = fmt.Errorf("读取产物 %s 失败：%w", image.Path, readErr)
 				continue
 			}
 			info, saveErr := s.store.Save(raw, image.Format)
 			if saveErr != nil {
-				warnf("留存产物失败：%v", saveErr)
+				persistErr = fmt.Errorf("留存产物失败：%w", saveErr)
 				continue
 			}
-			stored[i] = storedArtifact{info: info, originalPath: image.Path, ok: true}
+			originalPath := ""
+			if explicitOutputDir {
+				originalPath = image.Path
+			}
+			stored[i] = storedArtifact{info: info, originalPath: originalPath, ok: true}
 			image.Path = info.Path
 			image.Bytes = info.Bytes
+		}
+		if persistErr != nil {
+			// 保留已生成文件，避免失败时把付费产物也删掉。
+			keepTempDir = true
+			location := o.out
+			if location == "" {
+				location = tempDir
+			}
+			werr := withExit(exitGeneral, fmt.Errorf("%w；已生成文件保留在 %s", persistErr, location))
+			s.recordImageAudit(tool, o, start, nil, werr, o.result)
+			return nil, output, werr
 		}
 	}
 
@@ -555,7 +586,7 @@ func renderMCPImageResult(result *imageResult, stored []storedArtifact) (*mcp.Ca
 		if index < len(stored) && stored[index].ok {
 			item.ArtifactID = stored[index].info.ID
 			item.SHA256 = stored[index].info.SHA256
-			if stored[index].originalPath != image.Path {
+			if stored[index].originalPath != "" && stored[index].originalPath != image.Path {
 				item.OutputPath = stored[index].originalPath
 			}
 		}
@@ -636,6 +667,7 @@ func (s *mcpService) httpHandler(token string) http.Handler {
 		return server
 	}, &mcp.StreamableHTTPOptions{
 		MaxRequestBodyBytes: mcpMaxRequestBody,
+		SessionTimeout:      mcpSessionTimeout,
 	})
 
 	path := strings.TrimSpace(s.root.mcpPath)
@@ -653,13 +685,30 @@ func (s *mcpService) httpHandler(token string) http.Handler {
 	return mux
 }
 
+func (s *mcpService) httpServiceToken() string {
+	if token := strings.TrimSpace(s.root.mcpToken); token != "" {
+		return token
+	}
+	return strings.TrimSpace(os.Getenv("IMAGE_GEN_SERVICE_TOKEN"))
+}
+
+// resolveHTTPToken 决定 HTTP 模式是否允许启动：缺 token 且未显式放开时拒绝。
+func (s *mcpService) resolveHTTPToken() (string, error) {
+	token := s.httpServiceToken()
+	if token == "" && !s.root.mcpAllowUnauth {
+		return "", withExit(exitConfig, errors.New(
+			"HTTP MCP 需要 --service-token 或 IMAGE_GEN_SERVICE_TOKEN；仅本机调试可加 --allow-unauthenticated"))
+	}
+	return token, nil
+}
+
 func (s *mcpService) runHTTP(ctx context.Context) error {
-	token := strings.TrimSpace(s.root.mcpToken)
-	if token == "" {
-		token = strings.TrimSpace(os.Getenv("IMAGE_GEN_SERVICE_TOKEN"))
+	token, err := s.resolveHTTPToken()
+	if err != nil {
+		return err
 	}
 	if token == "" {
-		fmt.Fprintln(os.Stderr, "image-gen: 警告：未设置 --service-token / IMAGE_GEN_SERVICE_TOKEN，HTTP MCP 不校验调用方")
+		fmt.Fprintln(os.Stderr, "image-gen: 警告：HTTP MCP 未校验调用方（--allow-unauthenticated），仅建议本机调试使用")
 	}
 	if s.store != nil {
 		go s.cleanupLoop(ctx)

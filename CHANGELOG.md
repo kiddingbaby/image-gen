@@ -2,12 +2,18 @@
 
 本文件记录面向用户的变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.13.0] - 2026-12-14
 
 ### Added
 
-- `image-gen mcp`：把生成、编辑和模型列表暴露成 MCP 工具，支持 stdio 与 streamable HTTP；HTTP 模式可用 Bearer 服务 token 鉴权。工具直接复用 CLI 的配置、参数校验、请求与落盘逻辑，CLI 行为不变。
-- `image-gen mcp` 服务模式：产物按内容哈希留存到 `--state-dir`，`audit.jsonl` 记录调用审计，`--retention-days` 定期清理过期产物；工具返回 `artifact_id`/`sha256`，`edit_image` 支持 `artifact_ids` 复用已留存图片；HTTP 增加公开的 `/health`、`/healthz`。
+- `image-gen mcp`：把生成、编辑和模型列表暴露成 MCP 工具，支持 stdio 与 streamable HTTP；HTTP 模式要求 Bearer 服务 token。工具直接复用 CLI 的配置、参数校验、请求与落盘逻辑，CLI 行为不变。
+- `image-gen mcp` 服务模式：产物按内容哈希留存到 `--state-dir`，`audit.jsonl` 记录调用审计（超过 `--audit-max-bytes` 轮转），`--retention-days` 定期清理过期产物；工具返回 `artifact_id`/`sha256`，`edit_image` 支持 `artifact_ids` 复用已留存图片；HTTP 增加公开的 `/health`、`/healthz`，空闲会话 30 分钟过期。
+
+### Fixed
+
+- MCP 拒绝 `prompt` 为单个 `-`，避免 stdio 模式下读取 MCP 协议本身的 stdin。
+- 产物留存失败时保留已生成文件并返回错误，不再返回随后被删除的临时路径；`output_path` 只在显式指定 `output_dir` 时返回。
+- HTTP 模式未设置 service token 时拒绝启动；`--allow-unauthenticated` 仅用于本机调试。产物写入串行化，避免并发重命名冲突。
 
 ## [0.12.0] - 2026-11-09
 

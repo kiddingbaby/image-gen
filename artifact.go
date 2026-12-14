@@ -20,6 +20,8 @@ const (
 	artifactIDHexLen      = 16
 	auditPromptExcerpt    = 200 // 审计里保留的提示词字符数上限
 	auditSchemaVersion    = 1
+
+	defaultAuditMaxBytes int64 = 64 << 20 // audit.jsonl 单文件上限，超出后轮转
 )
 
 var artifactIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
@@ -63,11 +65,13 @@ type auditRecord struct {
 
 // artifactStore 管理服务端产物与审计日志。同进程内并发调用由 mu 串行化。
 type artifactStore struct {
-	dir       string
-	auditPath string
-	retention time.Duration
-	mu        sync.Mutex
-	audit     *os.File
+	dir           string
+	auditPath     string
+	auditMaxBytes int64
+	auditBytes    int64
+	retention     time.Duration
+	mu            sync.Mutex
+	audit         *os.File
 }
 
 func defaultMCPStateDir() string {
@@ -81,7 +85,7 @@ func defaultMCPStateDir() string {
 	return filepath.Join(home, ".local", "state", "image-gen")
 }
 
-func newArtifactStore(stateDir string, retentionDays int) (*artifactStore, error) {
+func newArtifactStore(stateDir string, retentionDays int, auditMaxBytes int64) (*artifactStore, error) {
 	stateDir = strings.TrimSpace(stateDir)
 	if stateDir == "" {
 		return nil, errors.New("产物状态目录为空；用 --state-dir 指定，或设置 XDG_STATE_HOME")
@@ -95,11 +99,22 @@ func newArtifactStore(stateDir string, retentionDays int) (*artifactStore, error
 	if err != nil {
 		return nil, fmt.Errorf("打开审计日志失败：%w", err)
 	}
+	var auditBytes int64
+	if info, statErr := audit.Stat(); statErr == nil {
+		auditBytes = info.Size()
+	}
 	retention := time.Duration(0)
 	if retentionDays > 0 {
 		retention = time.Duration(retentionDays) * 24 * time.Hour
 	}
-	return &artifactStore{dir: dir, auditPath: auditPath, retention: retention, audit: audit}, nil
+	return &artifactStore{
+		dir:           dir,
+		auditPath:     auditPath,
+		auditMaxBytes: auditMaxBytes,
+		auditBytes:    auditBytes,
+		retention:     retention,
+		audit:         audit,
+	}, nil
 }
 
 func (s *artifactStore) Close() error {
@@ -122,6 +137,9 @@ func artifactExtension(format string) string {
 
 // Save 按内容哈希落盘；已存在同名同大小文件时直接复用，避免重复写。
 func (s *artifactStore) Save(data []byte, format string) (artifactInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	sum := sha256.Sum256(data)
 	full := hex.EncodeToString(sum[:])
 	id := full[:artifactIDHexLen]
@@ -201,7 +219,8 @@ func (s *artifactStore) Cleanup(now time.Time) (int, error) {
 	return removed, nil
 }
 
-// Audit 追加一行 JSON 审计记录；写入失败只返回错误，由调用方决定日志级别。
+// Audit 追加一行 JSON 审计记录；超过 auditMaxBytes 时先轮转为 audit.jsonl.1。
+// 写入失败只返回错误，由调用方决定日志级别。
 func (s *artifactStore) Audit(record auditRecord) error {
 	if s == nil || s.audit == nil {
 		return nil
@@ -210,10 +229,38 @@ func (s *artifactStore) Audit(record auditRecord) error {
 	if err != nil {
 		return err
 	}
+	line := append(data, '\n')
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err = s.audit.Write(append(data, '\n'))
+	if s.auditMaxBytes > 0 && s.auditBytes+int64(len(line)) > s.auditMaxBytes {
+		if err := s.rotateAuditLocked(); err != nil {
+			return err
+		}
+	}
+	written, err := s.audit.Write(line)
+	s.auditBytes += int64(written)
 	return err
+}
+
+// rotateAuditLocked 把当前审计文件改名为 .1 并重新打开；旧的 .1 会被覆盖。
+// 调用方必须持有 s.mu。
+func (s *artifactStore) rotateAuditLocked() error {
+	if err := s.audit.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		return fmt.Errorf("轮转审计日志失败：%w", err)
+	}
+	s.audit = nil
+	_ = os.Remove(s.auditPath + ".1")
+	if err := os.Rename(s.auditPath, s.auditPath+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("轮转审计日志失败：%w", err)
+	}
+	audit, err := os.OpenFile(s.auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("重新打开审计日志失败：%w", err)
+	}
+	s.audit = audit
+	s.auditBytes = 0
+	return nil
 }
 
 func promptSHA256(prompt string) string {

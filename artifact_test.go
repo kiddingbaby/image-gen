@@ -17,7 +17,7 @@ import (
 func newMCPTestServiceWithStore(t *testing.T, baseURL string) (*mcpService, string) {
 	t.Helper()
 	stateDir := t.TempDir()
-	store, err := newArtifactStore(stateDir, 30)
+	store, err := newArtifactStore(stateDir, 30, defaultAuditMaxBytes)
 	if err != nil {
 		t.Fatalf("newArtifactStore: %v", err)
 	}
@@ -61,7 +61,7 @@ func readAuditRecords(t *testing.T, stateDir string) []map[string]any {
 
 func TestArtifactStoreSaveResolveAndDedup(t *testing.T) {
 	stateDir := t.TempDir()
-	store, err := newArtifactStore(stateDir, 30)
+	store, err := newArtifactStore(stateDir, 30, defaultAuditMaxBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestArtifactStoreSaveResolveAndDedup(t *testing.T) {
 }
 
 func TestArtifactStoreCleanupRemovesExpiredOnly(t *testing.T) {
-	store, err := newArtifactStore(t.TempDir(), 30)
+	store, err := newArtifactStore(t.TempDir(), 30, defaultAuditMaxBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestArtifactStoreCleanupRemovesExpiredOnly(t *testing.T) {
 	}
 
 	// retention 0 表示不清理。
-	keepStore, err := newArtifactStore(t.TempDir(), 0)
+	keepStore, err := newArtifactStore(t.TempDir(), 0, defaultAuditMaxBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestArtifactStoreCleanupRemovesExpiredOnly(t *testing.T) {
 
 func TestArtifactStoreAuditWritesJSONLines(t *testing.T) {
 	stateDir := t.TempDir()
-	store, err := newArtifactStore(stateDir, 30)
+	store, err := newArtifactStore(stateDir, 30, defaultAuditMaxBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,5 +368,189 @@ func TestMCPFailureAuditRecordsErrorContract(t *testing.T) {
 	}
 	if auditErr["generation_status"] == nil {
 		t.Fatalf("generation_status missing: %v", auditErr)
+	}
+}
+
+func TestArtifactStoreAuditRotation(t *testing.T) {
+	stateDir := t.TempDir()
+	store, err := newArtifactStore(stateDir, 30, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	for i := 0; i < 8; i++ {
+		if err := store.Audit(auditRecord{
+			SchemaVersion: auditSchemaVersion,
+			Time:          time.Now().Format(time.RFC3339),
+			Tool:          "generate_image",
+			Status:        "succeeded",
+			PromptSHA256:  promptSHA256("猫"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "audit.jsonl.1")); err != nil {
+		t.Fatalf("rotated audit missing: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(stateDir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() >= 300 {
+		t.Fatalf("audit size=%d still over limit", info.Size())
+	}
+}
+
+func TestMCPRejectsStdinPrompt(t *testing.T) {
+	resetEnv(t)
+	gateway := newFakeImageGateway(t)
+	defer gateway.Close()
+	service, stateDir := newMCPTestServiceWithStore(t, gateway.URL)
+	session := connectMCPTestClient(t, service.server())
+
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "generate_image",
+		Arguments: map[string]any{"prompt": "-"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.IsError {
+		t.Fatalf("expected tool error, got %v", result.Content)
+	}
+	if text := textContent(t, result); !strings.Contains(text, "stdin") {
+		t.Fatalf("error=%q", text)
+	}
+	records := readAuditRecords(t, stateDir)
+	if len(records) != 1 || records[0]["status"] != "failed" {
+		t.Fatalf("audit=%v", records)
+	}
+}
+
+func TestMCPPersistFailureKeepsGeneratedFiles(t *testing.T) {
+	resetEnv(t)
+	gateway := newFakeImageGateway(t)
+	defer gateway.Close()
+	service, _ := newMCPTestServiceWithStore(t, gateway.URL)
+
+	// 把产物目录指向普通文件，制造留存失败。
+	blocked := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service.store.dir = blocked
+
+	before, _ := filepath.Glob(filepath.Join(os.TempDir(), "image-gen-mcp-*"))
+	session := connectMCPTestClient(t, service.server())
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "generate_image",
+		Arguments: map[string]any{"prompt": "猫", "model": "m"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.IsError {
+		t.Fatalf("expected persist error, got %v", result.Content)
+	}
+	text := textContent(t, result)
+	if !strings.Contains(text, "保留在") {
+		t.Fatalf("error=%q", text)
+	}
+
+	after, _ := filepath.Glob(filepath.Join(os.TempDir(), "image-gen-mcp-*"))
+	kept := ""
+	for _, dir := range after {
+		found := false
+		for _, old := range before {
+			if dir == old {
+				found = true
+			}
+		}
+		if !found {
+			kept = dir
+		}
+	}
+	if kept == "" {
+		t.Fatal("expected kept temp directory")
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(kept) })
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("kept dir missing: %v", err)
+	}
+}
+
+func TestMCPOutputPathOnlyWithExplicitDir(t *testing.T) {
+	resetEnv(t)
+	gateway := newFakeImageGateway(t)
+	defer gateway.Close()
+	service, _ := newMCPTestServiceWithStore(t, gateway.URL)
+	session := connectMCPTestClient(t, service.server())
+
+	type imageItem struct {
+		Path       string `json:"path"`
+		OutputPath string `json:"output_path"`
+	}
+	var first struct {
+		Images []imageItem `json:"images"`
+	}
+	generated, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "generate_image",
+		Arguments: map[string]any{"prompt": "猫", "model": "m"},
+	})
+	if err != nil || generated.IsError {
+		t.Fatalf("generate: err=%v result=%v", err, generated)
+	}
+	decodeStructured(t, generated, &first)
+	if len(first.Images) != 1 || first.Images[0].OutputPath != "" {
+		t.Fatalf("unexpected output_path without explicit dir: %+v", first.Images)
+	}
+
+	outDir := t.TempDir()
+	var second struct {
+		Images []imageItem `json:"images"`
+	}
+	generated, err = session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "generate_image",
+		Arguments: map[string]any{"prompt": "猫", "model": "m", "output_dir": outDir},
+	})
+	if err != nil || generated.IsError {
+		t.Fatalf("generate with dir: err=%v result=%v", err, generated)
+	}
+	decodeStructured(t, generated, &second)
+	if len(second.Images) != 1 || second.Images[0].OutputPath == "" {
+		t.Fatalf("expected output_path: %+v", second.Images)
+	}
+	if _, err := os.Stat(second.Images[0].OutputPath); err != nil {
+		t.Fatalf("output_path missing: %v", err)
+	}
+}
+
+func TestMCPHTTPTokenPolicy(t *testing.T) {
+	t.Setenv("IMAGE_GEN_SERVICE_TOKEN", "")
+	service := newMCPTestService(t, "http://127.0.0.1:1/v1")
+
+	if token := service.httpServiceToken(); token != "" {
+		t.Fatalf("unexpected token %q", token)
+	}
+	if _, err := service.resolveHTTPToken(); err == nil {
+		t.Fatal("expected error without token and without allow-unauthenticated")
+	}
+
+	service.root.mcpAllowUnauth = true
+	if token, err := service.resolveHTTPToken(); err != nil || token != "" {
+		t.Fatalf("allow-unauthenticated token=%q err=%v", token, err)
+	}
+
+	service.root.mcpAllowUnauth = false
+	service.root.mcpToken = "flag-token"
+	if token, err := service.resolveHTTPToken(); err != nil || token != "flag-token" {
+		t.Fatalf("flag token=%q err=%v", token, err)
+	}
+
+	service.root.mcpToken = ""
+	t.Setenv("IMAGE_GEN_SERVICE_TOKEN", "env-token")
+	if token, err := service.resolveHTTPToken(); err != nil || token != "env-token" {
+		t.Fatalf("env token=%q err=%v", token, err)
 	}
 }
