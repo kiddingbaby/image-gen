@@ -347,7 +347,7 @@ func (s *mcpService) runImage(o *options, editing bool, tool string) (*mcp.CallT
 		s.recordImageAudit(tool, o, start, nil, err, nil)
 		return nil, output, err
 	}
-	if o.prompt == "-" {
+	if strings.TrimSpace(o.prompt) == "-" {
 		err := withExit(exitUsage, errors.New(`prompt 不能是单个 "-"：MCP 不支持从 stdin 读取提示词`))
 		s.recordImageAudit(tool, o, start, nil, err, nil)
 		return nil, output, err

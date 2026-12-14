@@ -333,37 +333,39 @@ func TestMCPStdioProtocolStaysClean(t *testing.T) {
 			t.Fatalf("write stdin: %v", err)
 		}
 	}
-	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}`)
-	time.Sleep(200 * time.Millisecond)
-	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
-	time.Sleep(200 * time.Millisecond)
-	send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"generate_image","arguments":{"prompt":"猫","model":"m"}}}`)
-
-	deadline := time.After(30 * time.Second)
-	responses := 0
-	for responses < 2 {
-		select {
-		case line, ok := <-lines:
-			if !ok {
-				t.Fatalf("stdout closed early: %s", stderr.String())
-			}
-			var message map[string]any
-			if err := json.Unmarshal([]byte(line), &message); err != nil {
-				t.Fatalf("non-JSON-RPC stdout line %q; stderr=%s", line, stderr.String())
-			}
-			responses++
-			if id, _ := message["id"].(float64); id == 2 {
-				if rpcErr, ok := message["error"]; ok {
-					t.Fatalf("tool call failed: %v; stderr=%s", rpcErr, stderr.String())
+	nextMessage := func(wantID float64) map[string]any {
+		t.Helper()
+		deadline := time.After(30 * time.Second)
+		for {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					t.Fatalf("stdout closed before response id=%v; stderr=%s", wantID, stderr.String())
 				}
-				result, _ := message["result"].(map[string]any)
-				if result["isError"] == true {
-					t.Fatalf("tool error: %v", result["content"])
+				var message map[string]any
+				if err := json.Unmarshal([]byte(line), &message); err != nil {
+					t.Fatalf("non-JSON-RPC stdout line %q; stderr=%s", line, stderr.String())
 				}
+				if id, _ := message["id"].(float64); id == wantID {
+					return message
+				}
+			case <-deadline:
+				t.Fatalf("timeout waiting for response id=%v; stderr=%s", wantID, stderr.String())
 			}
-		case <-deadline:
-			t.Fatalf("timeout waiting for responses; stderr=%s", stderr.String())
 		}
+	}
+
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}`)
+	nextMessage(1)
+	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"generate_image","arguments":{"prompt":"猫","model":"m"}}}`)
+	response := nextMessage(2)
+	if rpcErr, ok := response["error"]; ok {
+		t.Fatalf("tool call failed: %v; stderr=%s", rpcErr, stderr.String())
+	}
+	result, _ := response["result"].(map[string]any)
+	if result["isError"] == true {
+		t.Fatalf("tool error: %v", result["content"])
 	}
 	if err := stdin.Close(); err != nil {
 		t.Fatal(err)

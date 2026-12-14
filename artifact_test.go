@@ -409,22 +409,30 @@ func TestMCPRejectsStdinPrompt(t *testing.T) {
 	service, stateDir := newMCPTestServiceWithStore(t, gateway.URL)
 	session := connectMCPTestClient(t, service.server())
 
-	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      "generate_image",
-		Arguments: map[string]any{"prompt": "-"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.IsError {
-		t.Fatalf("expected tool error, got %v", result.Content)
-	}
-	if text := textContent(t, result); !strings.Contains(text, "stdin") {
-		t.Fatalf("error=%q", text)
+	variants := []string{"-", " - ", "- ", " -", "\t-\n"}
+	for _, prompt := range variants {
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "generate_image",
+			Arguments: map[string]any{"prompt": prompt},
+		})
+		if err != nil {
+			t.Fatalf("prompt %q: %v", prompt, err)
+		}
+		if !result.IsError {
+			t.Fatalf("prompt %q: expected tool error, got %v", prompt, result.Content)
+		}
+		if text := textContent(t, result); !strings.Contains(text, "stdin") {
+			t.Fatalf("prompt %q error=%q", prompt, text)
+		}
 	}
 	records := readAuditRecords(t, stateDir)
-	if len(records) != 1 || records[0]["status"] != "failed" {
-		t.Fatalf("audit=%v", records)
+	if len(records) != len(variants) {
+		t.Fatalf("audit records=%d want %d", len(records), len(variants))
+	}
+	for _, record := range records {
+		if record["status"] != "failed" {
+			t.Fatalf("record=%v", record)
+		}
 	}
 }
 
@@ -552,5 +560,49 @@ func TestMCPHTTPTokenPolicy(t *testing.T) {
 	t.Setenv("IMAGE_GEN_SERVICE_TOKEN", "env-token")
 	if token, err := service.resolveHTTPToken(); err != nil || token != "env-token" {
 		t.Fatalf("env token=%q err=%v", token, err)
+	}
+}
+
+func TestArtifactStoreAuditRotationFailureKeepsWriting(t *testing.T) {
+	stateDir := t.TempDir()
+	store, err := newArtifactStore(stateDir, 30, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	record := auditRecord{
+		SchemaVersion: auditSchemaVersion,
+		Time:          time.Now().Format(time.RFC3339),
+		Tool:          "generate_image",
+		Status:        "succeeded",
+		PromptSHA256:  promptSHA256("猫"),
+	}
+	if err := store.Audit(record); err != nil {
+		t.Fatal(err)
+	}
+
+	// 让下一次写入触发轮转，并把 .1 占成非空目录使 rename 失败。
+	if err := os.MkdirAll(filepath.Join(stateDir, "audit.jsonl.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "audit.jsonl.1", "block"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store.auditBytes = store.auditMaxBytes
+
+	if err := store.Audit(record); err == nil {
+		t.Fatal("expected rotation error")
+	} else if !strings.Contains(err.Error(), "轮转审计日志失败") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// 轮转失败后仍要继续写；后续写入不再尝试轮转。
+	if err := store.Audit(record); err != nil {
+		t.Fatalf("follow-up audit: %v", err)
+	}
+	records := readAuditRecords(t, stateDir)
+	if len(records) != 3 {
+		t.Fatalf("records=%d want 3", len(records))
 	}
 }

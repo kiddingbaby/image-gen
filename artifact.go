@@ -220,10 +220,10 @@ func (s *artifactStore) Cleanup(now time.Time) (int, error) {
 }
 
 // Audit 追加一行 JSON 审计记录；超过 auditMaxBytes 时先轮转为 audit.jsonl.1。
-// 写入失败只返回错误，由调用方决定日志级别。
+// 轮转失败会停用后续轮转并返回错误，但当前记录仍会写入，避免静默丢审计。
 func (s *artifactStore) Audit(record auditRecord) error {
 	if s == nil || s.audit == nil {
-		return nil
+		return errors.New("审计日志不可用")
 	}
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -233,33 +233,64 @@ func (s *artifactStore) Audit(record auditRecord) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var rotateErr error
 	if s.auditMaxBytes > 0 && s.auditBytes+int64(len(line)) > s.auditMaxBytes {
-		if err := s.rotateAuditLocked(); err != nil {
-			return err
+		rotateErr = s.rotateAuditLocked()
+	}
+	if s.audit == nil {
+		if rotateErr != nil {
+			return rotateErr
 		}
+		return errors.New("审计日志不可用")
 	}
 	written, err := s.audit.Write(line)
 	s.auditBytes += int64(written)
-	return err
+	return errors.Join(rotateErr, err)
 }
 
 // rotateAuditLocked 把当前审计文件改名为 .1 并重新打开；旧的 .1 会被覆盖。
+// 任何一步失败都会尝试重新打开原文件继续追加，并停用轮转，避免后续记录被丢弃。
 // 调用方必须持有 s.mu。
 func (s *artifactStore) rotateAuditLocked() error {
-	if err := s.audit.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
-		return fmt.Errorf("轮转审计日志失败：%w", err)
+	if s.audit == nil {
+		return errors.New("审计日志不可用")
 	}
-	s.audit = nil
+	if err := s.audit.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		s.auditMaxBytes = 0
+		if reopenErr := s.reopenAuditLocked(); reopenErr != nil {
+			return fmt.Errorf("关闭审计日志失败：%w；重新打开也失败：%w", err, reopenErr)
+		}
+		return fmt.Errorf("关闭审计日志失败：%w", err)
+	}
 	_ = os.Remove(s.auditPath + ".1")
 	if err := os.Rename(s.auditPath, s.auditPath+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.auditMaxBytes = 0
+		if reopenErr := s.reopenAuditLocked(); reopenErr != nil {
+			return fmt.Errorf("轮转审计日志失败：%w；重新打开也失败：%w", err, reopenErr)
+		}
 		return fmt.Errorf("轮转审计日志失败：%w", err)
 	}
 	audit, err := os.OpenFile(s.auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
+		s.audit = nil
 		return fmt.Errorf("重新打开审计日志失败：%w", err)
 	}
 	s.audit = audit
 	s.auditBytes = 0
+	return nil
+}
+
+// reopenAuditLocked 在原路径重新打开审计日志；调用方必须持有 s.mu。
+func (s *artifactStore) reopenAuditLocked() error {
+	audit, err := os.OpenFile(s.auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		s.audit = nil
+		return err
+	}
+	s.audit = audit
+	if info, statErr := audit.Stat(); statErr == nil {
+		s.auditBytes = info.Size()
+	}
 	return nil
 }
 
