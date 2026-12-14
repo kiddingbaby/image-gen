@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -284,7 +285,11 @@ func TestMCPStdioProtocolStaysClean(t *testing.T) {
 	gateway := newFakeImageGateway(t)
 	defer gateway.Close()
 
-	binary := filepath.Join(t.TempDir(), "image-gen")
+	binaryName := "image-gen"
+	if runtime.GOOS == "windows" {
+		binaryName += ".exe"
+	}
+	binary := filepath.Join(t.TempDir(), binaryName)
 	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}
