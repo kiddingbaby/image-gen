@@ -230,16 +230,16 @@ func usageErr(err error) error { return withExit(exitUsage, err) }
 func TestPickImageModelsPrefersDeclaredMode(t *testing.T) {
 	// 有 mode：只列 image_generation，读图模型不算
 	entries := []modelEntry{
-		{ID: "hubimg/gpt-image-2.5-flare", Mode: "image_generation"},
-		{ID: "hub/medium/1024-x-1024/gpt-image-1"},
+		{ID: "example/gpt-image-2.5-flare", Mode: "image_generation"},
+		{ID: "relay/medium/1024-x-1024/gpt-image-1"},
 		{ID: "gpt-4o", Mode: "chat"},
-		{ID: "hubimg/gpt-image-2.5-sunburst", Mode: "image_generation"},
+		{ID: "example/gpt-image-2.5-sunburst", Mode: "image_generation"},
 	}
 	ids, confident := pickImageModels(entries)
 	if !confident {
 		t.Fatal("网关声明了 mode，应当 confident")
 	}
-	if len(ids) != 2 || ids[0] != "hubimg/gpt-image-2.5-flare" || ids[1] != "hubimg/gpt-image-2.5-sunburst" {
+	if len(ids) != 2 || ids[0] != "example/gpt-image-2.5-flare" || ids[1] != "example/gpt-image-2.5-sunburst" {
 		t.Errorf("只应列出两个生图模型，实际：%v", ids)
 	}
 

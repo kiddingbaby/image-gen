@@ -1,6 +1,6 @@
 # Contributing
 
-欢迎提 issue 与 PR。这个仓只包含 CLI 本体；参数、退出码、失败信息解读这些**用法文档**在 [kiddingbaby/skills 的 image-gen skill](https://github.com/kiddingbaby/skills/blob/main/skills/image-gen/SKILL.md)，两边不要互相抄。
+欢迎提 issue 与 PR。这个仓包含 CLI 与 MCP server 本体；参数、退出码、失败信息解读这些**用法文档**在 [kiddingbaby/skills 的 image-gen skill](https://github.com/kiddingbaby/skills/blob/main/skills/image-gen/SKILL.md)，两边不要互相抄。
 
 ## 开发环境
 

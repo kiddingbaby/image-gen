@@ -120,12 +120,22 @@ type options struct {
 	timeout              time.Duration
 	jsonOutput           bool
 	quiet                bool
+	stdout               io.Writer
 	noInput              bool
 	prompt               string
 	promptArgument       bool
 	keyword              string
 	imagePaths           []string
 	maskPath             string
+	mcpTransport         string
+	mcpAddr              string
+	mcpPath              string
+	mcpToken             string
+	mcpStateDir          string
+	mcpRetentionDays     int
+	mcpNoStore           bool
+	mcpAuditMaxBytes     int64
+	mcpAllowUnauth       bool
 }
 
 type optionalIntValue struct {
@@ -273,6 +283,7 @@ func rootCommand(o *options) *cobra.Command {
 		newGenerateCmd(o),
 		newEditCmd(o),
 		newModelsCmd(o),
+		newMCPCmd(o),
 		newInitCmd(o),
 		newVersionCmd(),
 	)
@@ -789,47 +800,57 @@ type modelsResult struct {
 	Models             []string `json:"models"`
 }
 
-func cmdModels(o *options, cfg config) error {
+// fetchModels 拉取并过滤模型列表；cmdModels 与 MCP 工具共用，不碰 stdout。
+func fetchModels(o *options, cfg config) (modelsResult, error) {
 	timeout, err := timeoutOf(o)
 	if err != nil {
-		return withExit(exitUsage, err)
+		return modelsResult{}, withExit(exitUsage, err)
 	}
 	t, err := resolveTarget(o, cfg)
 	if err != nil {
-		return err
+		return modelsResult{}, err
 	}
 	statusf(o, "正在读取模型列表……")
 	status, body, err := t.request(modelsPath, nil, timeout)
 	if err != nil {
-		return withExit(exitNetwork, err)
+		return modelsResult{}, withExit(exitNetwork, err)
 	}
 	if status >= 400 {
-		return withExit(exitUpstream, fmt.Errorf("列出模型失败（HTTP %d）：%s", status, truncate(string(body), 500)))
+		return modelsResult{}, withExit(exitUpstream, fmt.Errorf("列出模型失败（HTTP %d）：%s", status, truncate(string(body), 500)))
 	}
 	var resp struct {
 		Data []modelEntry `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return withExit(exitUpstream, errors.New("模型列表响应格式无效"))
+		return modelsResult{}, withExit(exitUpstream, errors.New("模型列表响应格式无效"))
 	}
 	listing, confident := pickImageModels(resp.Data)
 
 	// models 命令的位置参数是关键词，不是 prompt。网关即使声明了
 	// 生图能力，也仍要应用关键词过滤，否则 `models grok` 会静默列出全部模型。
-	keyword := strings.TrimSpace(o.keyword)
 	matched := listing
-	if keyword != "" {
+	if keyword := strings.TrimSpace(o.keyword); keyword != "" {
 		matched = filterModels(listing, keyword)
 		if len(matched) == 0 {
-			return withExit(exitUsage, fmt.Errorf("没有名字包含 %q 的模型（共 %d 个）", keyword, len(listing)))
+			return modelsResult{}, withExit(exitUsage, fmt.Errorf("没有名字包含 %q 的模型（共 %d 个）", keyword, len(listing)))
 		}
 	}
+	if matched == nil {
+		matched = []string{}
+	}
+	return modelsResult{CapabilityDeclared: confident, Models: matched}, nil
+}
+
+func cmdModels(o *options, cfg config) error {
+	result, err := fetchModels(o, cfg)
+	if err != nil {
+		return err
+	}
+	keyword := strings.TrimSpace(o.keyword)
+	listing := result.Models
 
 	if o.jsonOutput {
-		if matched == nil {
-			matched = []string{}
-		}
-		data, err := json.Marshal(modelsResult{CapabilityDeclared: confident, Models: matched})
+		data, err := json.Marshal(result)
 		if err != nil {
 			return err
 		}
@@ -838,17 +859,17 @@ func cmdModels(o *options, cfg config) error {
 	}
 
 	if keyword != "" {
-		if confident {
-			fmt.Printf("名字包含 %q 的图像模型（%d 个）：\n", keyword, len(matched))
+		if result.CapabilityDeclared {
+			fmt.Printf("名字包含 %q 的图像模型（%d 个）：\n", keyword, len(listing))
 		} else {
-			fmt.Printf("名字包含 %q 的模型（%d 个，仅按名称匹配，不代表都能生图）：\n", keyword, len(matched))
+			fmt.Printf("名字包含 %q 的模型（%d 个，仅按名称匹配，不代表都能生图）：\n", keyword, len(listing))
 		}
-		printModels(matched)
+		printModels(listing)
 		return nil
 	}
 
 	// 网关声明了能力：直接给答案。
-	if confident {
+	if result.CapabilityDeclared {
 		fmt.Printf("可用图像模型（%d 个）：\n", len(listing))
 		printModels(listing)
 		return nil
@@ -942,6 +963,7 @@ func cmdImage(o *options, cfg config, editing bool) error {
 	}
 	o.result = newImageResult(operationName)
 	o.result.jsonl = o.jsonlOutput
+	o.result.writer = o.stdoutWriter()
 	if o.outputFormat != "" {
 		normalized, err := normalizeOutputFormat(o.outputFormat)
 		if err != nil {
@@ -1464,4 +1486,20 @@ func (o *options) context() context.Context {
 		return o.ctx
 	}
 	return context.Background()
+}
+
+// stdoutWriter 是结果输出的接缝：CLI 写 os.Stdout，MCP 模式丢弃，
+// 否则 stdio 传输时普通结果会污染 JSON-RPC 通道。
+func (o *options) stdoutWriter() io.Writer {
+	if o.stdout != nil {
+		return o.stdout
+	}
+	return os.Stdout
+}
+
+func (r *imageResult) stdoutWriter() io.Writer {
+	if r.writer != nil {
+		return r.writer
+	}
+	return os.Stdout
 }

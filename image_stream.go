@@ -26,7 +26,7 @@ type streamEvent struct {
 func (r *imageResult) emit(event streamEvent) error {
 	r.sequence++
 	event.Sequence = r.sequence
-	if err := json.NewEncoder(os.Stdout).Encode(event); err != nil {
+	if err := json.NewEncoder(r.stdoutWriter()).Encode(event); err != nil {
 		return imageError(exitGeneral, "output_failed", "output", fmt.Errorf("写入 stdout 失败：%w", err))
 	}
 	return nil
@@ -36,7 +36,7 @@ func (r *imageResult) publishImage(o *options, img savedImage, upstream string) 
 		return r.emit(streamEvent{Type: "image.completed", UpstreamType: upstream, Image: &img})
 	}
 	if !o.jsonOutput {
-		if _, err := fmt.Fprintln(os.Stdout, img.Path); err != nil {
+		if _, err := fmt.Fprintln(o.stdoutWriter(), img.Path); err != nil {
 			return imageError(exitGeneral, "output_failed", "output", fmt.Errorf("写入 stdout 失败：%w", err))
 		}
 	}
